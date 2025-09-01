@@ -7,33 +7,54 @@ from dataclasses import asdict
 import uuid
 from datetime import UTC, datetime
 from typing import Dict, List, Literal, cast
+from enum import Enum
 
 from langchain_core.messages import AIMessage, SystemMessage
 from langgraph.graph import StateGraph, START, END
-from langgraph.prebuilt import ToolNode
+from langgraph.prebuilt import ToolNode, tools_condition
 from langgraph.runtime import Runtime
 from langgraph.graph.ui import AnyUIMessage, ui_message_reducer, push_ui_message, delete_ui_message
 
 from react_agent.context import Context
-from react_agent.state import InputState, State, Plan, PlanStep
+from react_agent.state import InputState, State, Plan, PlanStep, TOOL_NAMES
 from react_agent.tools import TOOLS
 from react_agent.utils import load_chat_model
 from react_agent import prompts
 
-# Pydantic schema for structured output
-from pydantic import BaseModel, Field
-from typing import Optional, Dict, Any, List, Literal
+# Import json for step serialization
+import json
 
+# Pydantic schema for structured output
+from pydantic import BaseModel, Field, ConfigDict
+from typing import Optional, Union, List, Literal
+
+# (1) Per-tool input schemas (closed objects)
+class SearchInputs(BaseModel):
+    model_config = ConfigDict(extra="forbid")  # -> additionalProperties: false
+    query: str
+
+class NoInputs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    # no fields
+
+# (2) Tool choice as an enum (prevents null)
+class ToolChoice(str, Enum):
+    none = "none"
+    search = "search"  # add more tools here as you define their input models
+
+# (3) Your plan models (also closed)
 class PlanStepOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     id: str = Field(..., description="Stable ID for the step")
     title: str
     rationale: str
-    tool: Optional[str] = None
-    inputs: Optional[Dict[str, Any]] = None
+    tool: ToolChoice                           # required, no null
+    inputs: Optional[Union[SearchInputs, NoInputs]] = None
     success_criteria: List[str]
     status: Literal["todo","in_progress","done","blocked"] = "todo"
 
 class PlanOut(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     objective: str
     steps: List[PlanStepOut]
     risks: List[str] = []
@@ -108,9 +129,9 @@ async def call_model(
 async def plan(state: State, runtime: Runtime[Context]) -> Dict:
     """Create a structured plan and post it as a UI message."""
     model = load_chat_model(runtime.context.model)
-    planner = model.with_structured_output(PlanOut)
+    planner = model.with_structured_output(PlanOut, method="json_schema", strict=True)
 
-    tool_names = ", ".join(getattr(t, "__name__", repr(t)) for t in TOOLS)
+    tool_names = ", ".join(['none', 'search'])  # Update as you add more tools
     system = SystemMessage(
         content=prompts.PLAN_PROMPT.format(tool_names=tool_names)
     )
@@ -119,10 +140,22 @@ async def plan(state: State, runtime: Runtime[Context]) -> Dict:
     plan_obj: PlanOut = await planner.ainvoke([system, *state.messages])
 
     # Convert into our dataclasses for the agent's internal state
+    def convert_inputs(inputs_obj):
+        """Convert Union input models to dict for dataclass."""
+        if inputs_obj is None:
+            return None
+        if isinstance(inputs_obj, NoInputs):
+            return {}
+        if isinstance(inputs_obj, SearchInputs):
+            return {"query": inputs_obj.query}
+        return inputs_obj.model_dump() if hasattr(inputs_obj, 'model_dump') else {}
+
     steps = [
         PlanStep(
             id=s.id, title=s.title, rationale=s.rationale,
-            tool=s.tool, inputs=s.inputs, success_criteria=s.success_criteria,
+            tool=s.tool.value if s.tool.value != "none" else None, 
+            inputs=convert_inputs(s.inputs),
+            success_criteria=s.success_criteria,
             status=s.status
         )
         for s in plan_obj.steps
@@ -140,6 +173,24 @@ async def plan(state: State, runtime: Runtime[Context]) -> Dict:
         },
     )
     return {"plan": plan_dc, "current_step_idx": 0, "plan_ui_id": ui["id"]}
+
+
+async def announce_and_call(state: State, runtime: Runtime[Context]) -> Dict:
+    """Announce the current step and optionally call a tool."""
+    step = state.plan.steps[state.current_step_idx]
+    step_json = json.dumps(asdict(step), ensure_ascii=False)
+
+    base = load_chat_model(runtime.context.model)
+    
+    # Do NOT force a tool on the first announce pass, otherwise the model
+    # can only output a tool call (no "Doing: …" line).
+    actor_llm = base.bind_tools(TOOLS)
+
+    sys = SystemMessage(
+        content=prompts.EXEC_PROMPT.format(step_json=step_json)
+    )
+    ai = await actor_llm.ainvoke([sys, *state.messages])
+    return {"messages": [ai]}
 
 
 def update_plan_progress(state: State, runtime: Runtime[Context]) -> Dict:
@@ -204,32 +255,41 @@ def route_model_output(state: State) -> Literal["__end__", "tools"]:
 
 builder = StateGraph(State, input_schema=InputState, context_schema=Context)
 
-# NEW
+# Add nodes
 builder.add_node("plan", plan)
-builder.add_node("update_plan_progress", update_plan_progress)
-
-# (your existing nodes)
+builder.add_node("announce_and_call", announce_and_call)
 builder.add_node("call_model", call_model)
 builder.add_node("tools", ToolNode(TOOLS))
+builder.add_node("update_plan_progress", update_plan_progress)
 
 # Start by planning
 builder.add_edge(START, "plan")
 
-# After planning, proceed into your normal loop
-builder.add_edge("plan", "call_model")
+# After planning, announce step 0 and optionally call a tool
+builder.add_edge("plan", "announce_and_call")
 
-# Your existing conditional routing after call_model
+# Standard ReAct routing from announce_and_call
 builder.add_conditional_edges(
-    "call_model",
-    route_model_output,  # your function deciding: -> "tools" or -> "end"
+    "announce_and_call",
+    tools_condition,
+    {"tools": "tools", "__end__": "update_plan_progress"},
 )
 
-# After tools run, mark progress then return to model
-builder.add_edge("tools", "update_plan_progress")
+# After tools, continue with normal ReAct loop
+builder.add_edge("tools", "call_model")
+
+# Normal ReAct loop: think -> maybe tools -> think -> ...
+builder.add_conditional_edges(
+    "call_model",
+    tools_condition,
+    {"tools": "tools", "__end__": "update_plan_progress"},
+)
+
+# After a step finishes, update progress and either replan or continue
 builder.add_conditional_edges(
     "update_plan_progress",
     should_replan,
-    {"replan": "plan", "continue": "call_model", "__end__": END},
+    {"replan": "plan", "continue": "announce_and_call", "__end__": END},
 )
 
 

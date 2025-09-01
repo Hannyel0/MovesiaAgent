@@ -4,12 +4,24 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Sequence, List, Literal, Optional, Dict, Any
+from enum import Enum
 
 from langchain_core.messages import AnyMessage
 from langgraph.graph import add_messages
 from langgraph.managed import IsLastStep
 from typing_extensions import Annotated
 
+# Import TOOLS to build enum
+from react_agent.tools import TOOLS
+
+def _tool_name(t):
+    """Extract tool name from LangChain Tool or function."""
+    return getattr(t, "name", getattr(t, "__name__", type(t).__name__))
+
+TOOL_NAMES = [_tool_name(t) for t in TOOLS]
+
+# Create ToolChoice enum dynamically
+ToolChoice = Enum("ToolChoice", {"none": "none", **{n: n for n in TOOL_NAMES}})
 
 # ----- NEW: Plan types -----
 PlanStatus = Literal["todo", "in_progress", "done", "blocked"]
