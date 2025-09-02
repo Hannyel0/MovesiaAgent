@@ -16,8 +16,8 @@ from langgraph.runtime import Runtime
 from langgraph.graph.ui import AnyUIMessage, ui_message_reducer, push_ui_message, delete_ui_message
 
 from react_agent.context import Context
-from react_agent.state import InputState, State, Plan, PlanStep, TOOL_NAMES
-from react_agent.tools import TOOLS
+from react_agent.state import InputState, State, Plan, PlanStep, TOOL_NAMES, ToolChoice
+from react_agent.tools import TOOLS, STUB_TOOLS
 from react_agent.utils import load_chat_model
 from react_agent import prompts
 
@@ -33,14 +33,34 @@ class SearchInputs(BaseModel):
     model_config = ConfigDict(extra="forbid")  # -> additionalProperties: false
     query: str
 
+class WriteFileInputs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    path: str
+    content: str
+    overwrite: bool = False
+
+class GetProjectInfoInputs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    detail: Literal["basic", "full"] = "basic"
+
+class GetSnippetsInputs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    query: str
+    top_k: int = 3
+
+class CreateAssetsInputs(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    asset_type: Literal["prefab", "material", "texture", "audio", "script"]
+    name: str
+    count: int = 1
+    tags: Optional[List[str]] = None
+
 class NoInputs(BaseModel):
     model_config = ConfigDict(extra="forbid")
     # no fields
 
-# (2) Tool choice as an enum (prevents null)
-class ToolChoice(str, Enum):
-    none = "none"
-    search = "search"  # add more tools here as you define their input models
+# (2) Use the dynamic ToolChoice from state.py (covers *all* bound tools)
+#   -> remove the local class entirely
 
 # (3) Your plan models (also closed)
 class PlanStepOut(BaseModel):
@@ -49,7 +69,14 @@ class PlanStepOut(BaseModel):
     title: str
     rationale: str
     tool: ToolChoice                           # required, no null
-    inputs: Optional[Union[SearchInputs, NoInputs]] = None
+    inputs: Optional[Union[
+        SearchInputs,
+        WriteFileInputs,
+        GetProjectInfoInputs,
+        GetSnippetsInputs,
+        CreateAssetsInputs,
+        NoInputs
+    ]] = None
     success_criteria: List[str]
     status: Literal["todo","in_progress","done","blocked"] = "todo"
 
@@ -131,7 +158,7 @@ async def plan(state: State, runtime: Runtime[Context]) -> Dict:
     model = load_chat_model(runtime.context.model)
     planner = model.with_structured_output(PlanOut, method="json_schema", strict=True)
 
-    tool_names = ", ".join(['none', 'search'])  # Update as you add more tools
+    tool_names = ", ".join(["none"] + TOOL_NAMES)
     system = SystemMessage(
         content=prompts.PLAN_PROMPT.format(tool_names=tool_names)
     )
@@ -148,12 +175,20 @@ async def plan(state: State, runtime: Runtime[Context]) -> Dict:
             return {}
         if isinstance(inputs_obj, SearchInputs):
             return {"query": inputs_obj.query}
+        if isinstance(inputs_obj, WriteFileInputs):
+            return {"path": inputs_obj.path, "content": inputs_obj.content, "overwrite": inputs_obj.overwrite}
+        if isinstance(inputs_obj, GetProjectInfoInputs):
+            return {"detail": inputs_obj.detail}
+        if isinstance(inputs_obj, GetSnippetsInputs):
+            return {"query": inputs_obj.query, "top_k": inputs_obj.top_k}
+        if isinstance(inputs_obj, CreateAssetsInputs):
+            return {"asset_type": inputs_obj.asset_type, "name": inputs_obj.name, "count": inputs_obj.count, "tags": inputs_obj.tags}
         return inputs_obj.model_dump() if hasattr(inputs_obj, 'model_dump') else {}
 
     steps = [
         PlanStep(
             id=s.id, title=s.title, rationale=s.rationale,
-            tool=s.tool.value if s.tool.value != "none" else None, 
+            tool=s.tool.value,  # keep "none" as a string (no null) 
             inputs=convert_inputs(s.inputs),
             success_criteria=s.success_criteria,
             status=s.status

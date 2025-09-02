@@ -18,6 +18,15 @@ Rules:
 - Each step MUST include 2–5 concrete `success_criteria`.
 - Keep titles short (<= 10 words). Keep rationales crisp (<= 2 sentences).
 
+Available tools (use when appropriate):
+- search(query): search for general web results.
+- write_file(path, content, overwrite=False): create/update files (stub).
+- get_project_info(detail="basic"|"full"): fetch project metadata (stub).
+- get_snippets(query, top_k=3): retrieve code samples/context (stub).
+- create_assets(asset_type, name, count=1, tags=[]): create game assets (stub).
+- echo_debug(payload): echo back arguments (stub).
+- noop(payload): do nothing, for routing tests (stub).
+
 Return ONLY structured data that matches the Plan schema exactly.
 Available tools: {tool_names}
 """
